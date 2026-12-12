@@ -4,8 +4,8 @@
 [![Python](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/github/license/ProfessionallyEvil/shadowsaas-surface-scanner)](LICENSE)
 
-**Subdomain Takeover & Dangling CNAME Detector**  
-Author: [Jordan Bonagura](https://www.linkedin.com/in/jordan-bonagura) | [Secure Ideas - Professionally Evil](https://www.secureideas.com) | Version: 1.2
+**Subdomain Takeover & Dangling DNS Detector**  
+Author: [Jordan Bonagura](https://www.linkedin.com/in/jordan-bonagura) | [Secure Ideas - Professionally Evil](https://www.secureideas.com) | Version: 1.3
 
 ---
 
@@ -22,6 +22,8 @@ Author: [Jordan Bonagura](https://www.linkedin.com/in/jordan-bonagura) | [Secure
 ShadowSaaS Surface Scanner enumerates subdomains and detects dangling or abandoned SaaS integrations by correlating DNS records, HTTP responses, and provider-specific fingerprints. Designed for authorized penetration tests and security assessments to identify subdomain takeover opportunities before attackers do.
 
 A dangling CNAME occurs when a DNS record points to a hostname for a resource that has been deprovisioned or deleted, leaving it available for an attacker to claim. Once claimed, an attacker can host a service that appears to belong to the legitimate organization, enabling phishing, credential harvesting, CSP bypass, and cookie theft.
+
+An orphaned NS delegation is the same risk one level up the zone: instead of a CNAME pointing at a deprovisioned SaaS hostname, the subdomain's own authority has been delegated — via NS records — to a DNS zone at a managed provider (Azure DNS, AWS Route 53, Google Cloud DNS) that was never created, or has since been deleted. Anyone can provision a new zone with that same name at the provider and start answering for the subdomain — a takeover that never touches a CNAME at all.
 
 ---
 
@@ -42,9 +44,13 @@ A dangling CNAME occurs when a DNS record points to a hostname for a resource th
 | Shopify                | HTTP headers, cross-checked against CNAME to myshopify.com |
 | Firebase               | HTTP headers + body signature (strict) + CNAME to googlehosted.com required |
 | Cloudflare Pages       | HTTP body signature, cross-checked against CNAME to pages.dev (not claimable — informational) |
+| Azure DNS (NS delegation)       | Subdomain delegated via NS to an `azure-dns.{com,net,org,info}` cluster that returns REFUSED/NXDOMAIN on a direct, authoritative SOA query to every nameserver in the cluster — zone not provisioned |
+| AWS Route 53 (NS delegation)    | Subdomain delegated via NS to an `awsdns-*.{com,net,org,co.uk}` cluster with no corresponding hosted zone, confirmed the same way |
+| Google Cloud DNS (NS delegation) | Subdomain delegated via NS to a Google Cloud DNS nameserver cluster with no corresponding managed zone, confirmed the same way |
 
 > **Note (v1.1):** Providers detected only via HTTP fingerprinting (Heroku, Vercel, Netlify, Shopify, Cloudflare Pages) are now cross-validated against their expected CNAME domain pattern before being flagged. This prevents false positives when a backend behind an unrelated CDN (e.g. Fastly) returns a body or header that coincidentally matches a provider's fingerprint. Heroku detection was further refined to distinguish a live app's own 404 (not a takeover) from an empty-body 404 returned directly by Heroku's router when no app is bound to the hostname (confirmed dangling).
 
+> **Note (v1.3):** NS delegation is checked for every subdomain regardless of discovery source, including ones fed in directly via `--file` that CT logs/wordlists would never surface on their own (an orphaned zone never gets a TLS certificate issued, so it leaves no CT log trail). A subdomain is only confirmed orphaned when every nameserver in its delegated cluster consistently returns REFUSED or NXDOMAIN on a direct SOA query — a subdomain delegated via NS but resolving normally against an active zone is correctly left unflagged.
 ## Installation
 
 **Requirements:** Python 3.8+
@@ -193,7 +199,7 @@ Generates a self-contained branded report with:
 | `source` | How it was discovered (`ct_log`, `dns_bruteforce`, `wordlist`, `asverify_derived`, `direct_input`) |
 | `dns_active` | Whether the subdomain resolves in DNS |
 | `dns_target` | The resolved A record IP or CNAME target |
-| `saas` | Detected SaaS provider, or `null` |
+| `saas` | Detected SaaS provider, or `null`. Includes `azure_dns_orphaned_ns_delegation`, `aws_route53_orphaned_ns_delegation`, and `gcp_dns_orphaned_ns_delegation` for confirmed orphaned NS delegations |
 | `http_status` | HTTP status code from the probe, or `null` if unreachable |
 | `risk_score` | Integer 0–100 indicating overall risk |
 | `takeover_possible` | `true` if a takeover is assessed as possible |
@@ -207,7 +213,8 @@ Generates a self-contained branded report with:
 | 20 | Baseline — no indicators |
 | 30–40 | Minor signal (critical subdomain name, CDN detected) |
 | 50–60 | DNS active pointing to SaaS provider |
-| 70–100 | Takeover indicators confirmed |
+| 70–94 | Takeover indicators confirmed |
+| 95 | Orphaned NS delegation confirmed — REFUSED/NXDOMAIN on direct SOA query across every nameserver in the delegated cluster |
 
 ---
 
@@ -222,6 +229,8 @@ Generates a self-contained branded report with:
 **AWS CloudFront 404** — CloudFront distribution IDs are unique and never reused by AWS. A 404 from an active distribution is not a takeover.
 
 **Azure Traffic Manager with non-HTTP protocol** — Endpoints fronting LDAP, SMTP, VPN, or other non-HTTP services will not respond to HTTP probes. The tool checks for non-HTTP indicators in the subdomain name and DNS target before flagging these as orphaned.
+
+**NS delegation to an active zone** — A subdomain delegated via NS records is not itself a finding. The tool only confirms an orphaned delegation when every nameserver in the delegated cluster consistently returns REFUSED or NXDOMAIN on a direct SOA query; a delegation that resolves normally against a live zone at the provider is left unflagged.
 
 ---
 

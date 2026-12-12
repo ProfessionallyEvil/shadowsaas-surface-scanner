@@ -14,13 +14,17 @@ import tempfile
 import time
 import datetime
 import dns.resolver
+import dns.message
+import dns.query
+import dns.rcode
+import dns.rdatatype
 import requests
 import tldextract
 import urllib3
 import os
 from urllib.parse import urlparse
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 BRUTEFORCE_NAMES = [
     "api", "admin", "login", "auth", "portal",
@@ -103,6 +107,36 @@ MANAGED_SAAS_TYPES = (
     "azure_blob_storage",
     "aws_cloudfront",
 )
+
+# NS delegation patterns for major cloud DNS providers. A subdomain
+# delegated via NS to one of these providers, where every one of its own
+# listed name servers refuses to answer authoritatively for it, means the
+# parent zone still points at a provider account/zone that no longer
+# exists -- the zone was released/deleted, but nobody removed the NS
+# records pointing at it. This is a fundamentally different takeover
+# mechanism from everything else in this file: it isn't "a SaaS project
+# was deleted", it's "DNS authority for this exact name was never
+# reclaimed". Reclaiming it hands the claimant full DNS control over the
+# subdomain -- not just A/CNAME, but MX/SPF/DKIM/DMARC too, meaning
+# authenticated-looking outbound email as that subdomain becomes
+# possible, not just a spoofed web page.
+NS_DELEGATION_PROVIDER_PATTERNS = {
+    "azure_dns": re.compile(
+        r"^ns(\d+)-(\d+)\.azure-dns\.(com|net|org|info)\.?$", re.IGNORECASE
+    ),
+    "aws_route53": re.compile(
+        r"^ns-(\d+)\.awsdns-(\d+)\.(com|net|org|co\.uk)\.?$", re.IGNORECASE
+    ),
+    "google_cloud_dns": re.compile(
+        r"^ns-cloud-([a-e])(\d+)\.googledomains\.com\.?$", re.IGNORECASE
+    ),
+}
+
+NS_DELEGATION_PROVIDER_LABELS = {
+    "azure_dns": "Azure DNS",
+    "aws_route53": "AWS Route 53",
+    "google_cloud_dns": "Google Cloud DNS",
+}
 
 # Non-HTTP protocol indicators — subdomains/targets containing these labels
 # will never respond to HTTP probes even when fully active (LDAP, VPN, etc.).
@@ -502,6 +536,197 @@ def clean_dns_target(dns_target):
     if not dns_target:
         return None
     return dns_target.replace("CNAME ->", "").replace("A ->", "").strip().strip(".")
+
+
+# ---------------------------------------------------------------------------
+# Orphaned NS delegation detection
+# ---------------------------------------------------------------------------
+# Only meaningful when resolve_dns() above already failed on both CNAME
+# and A: an orphaned delegation means the provider refuses every record
+# type under that name, so a subdomain whose CNAME/A DID resolve cannot
+# be this case by definition. See check_ns_delegation_orphaned() for the
+# orchestration and analyze_subdomain() for where this plugs in.
+
+def _resolve_domain_ns_ips(domain):
+    """
+    Resolve `domain`'s own authoritative NS hostnames (via the normal
+    recursive resolver -- this works fine even for an orphaned child
+    delegation, since the parent zone itself isn't broken) and return
+    their IPv4 addresses. Returns [] on any failure.
+    """
+    try:
+        answers = dns.resolver.resolve(domain, "NS", lifetime=3.0)
+        hosts = [str(r.target).rstrip(".") for r in answers]
+    except dns.exception.DNSException:
+        return []
+    ips = []
+    for host in hosts:
+        try:
+            a = dns.resolver.resolve(host, "A", lifetime=3.0)
+            ips.append(str(a[0].address))
+        except dns.exception.DNSException:
+            continue
+    return ips
+
+
+def resolve_ns(subdomain, _rd=None):
+    """
+    Resolve NS records for subdomain. Returns a list of NS hostnames
+    (trailing dot stripped, lowercased), or [] if there is no NS
+    delegation at all for this exact name.
+
+    Tries the normal recursive resolver first -- fast, and correct for
+    the common case. This deliberately is NOT enough on its own for a
+    genuinely orphaned delegation: the recursive resolver tries to
+    follow the referral down to the orphaned provider cluster, gets
+    REFUSED from it, and gives up with SERVFAIL/timeout rather than
+    ever handing back the NS hostnames themselves -- so the one case
+    this function exists to detect is exactly the case where the fast
+    path looks like "no NS records at all" if nothing further is done.
+
+    That recursive attempt is capped at a short lifetime (2s) rather
+    than the resolver's 5s default: we already have a working fallback
+    for exactly the case where this attempt fails, so there's no reason
+    to pay the full default timeout (observed ~5s, retried across every
+    configured nameserver) before moving on to it. This matters because
+    it's paid once per genuinely-broken subdomain in a scan, not once
+    total.
+
+    When the fast path fails and `_rd` (the registered/parent domain)
+    is given, falls back to asking the parent zone's own authoritative
+    servers directly for `subdomain`'s NS records and reading the
+    referral out of the AUTHORITY section of that response -- this is
+    the delegation information itself, served by the parent, so it
+    doesn't require the broken child zone to answer at all.
+    """
+    try:
+        answers = dns.resolver.resolve(subdomain, "NS", lifetime=2.0)
+        return [str(r.target).rstrip(".").lower() for r in answers]
+    except dns.exception.DNSException:
+        pass
+
+    if not _rd:
+        return []
+
+    for parent_ip in _resolve_domain_ns_ips(_rd):
+        try:
+            query = dns.message.make_query(subdomain, dns.rdatatype.NS)
+            response = dns.query.udp(query, parent_ip, timeout=5)
+        except (dns.exception.DNSException, OSError):
+            continue
+        ns_hosts = [
+            str(rr.target).rstrip(".").lower()
+            for rrset in list(response.answer) + list(response.authority)
+            if rrset.rdtype == dns.rdatatype.NS
+            for rr in rrset
+        ]
+        if ns_hosts:
+            return sorted(set(ns_hosts))
+    return []
+
+
+def _detect_ns_delegation_provider(ns_hostnames):
+    """
+    Return the provider label (a key of NS_DELEGATION_PROVIDER_PATTERNS)
+    if EVERY given NS hostname matches that same provider's naming
+    pattern, else None. Requiring every listed NS to match (not just one)
+    avoids misclassifying a mixed/custom delegation that merely happens
+    to include one provider-pattern-shaped hostname.
+    """
+    if not ns_hostnames:
+        return None
+    for provider, pattern in NS_DELEGATION_PROVIDER_PATTERNS.items():
+        if all(pattern.match(h) for h in ns_hostnames):
+            return provider
+    return None
+
+
+def _resolve_ns_host_to_ip(hostname):
+    """Resolve a single NS hostname to an IPv4 address, or None on failure."""
+    try:
+        answers = dns.resolver.resolve(hostname, "A", lifetime=3.0)
+        return str(answers[0].address)
+    except dns.exception.DNSException:
+        return None
+
+
+def _query_soa_directly(subdomain, server_ip, timeout=5):
+    """
+    Send a SOA query for `subdomain` directly to `server_ip` -- bypassing
+    the normal resolver chain, which would otherwise just re-delegate
+    through the same broken path -- and return the response's rcode as
+    text (e.g. "REFUSED", "NXDOMAIN", "NOERROR"), or a "QUERY_FAILED (...)"
+    string if the query itself couldn't be sent/answered at the network
+    level (timeout, connection refused).
+    """
+    try:
+        query = dns.message.make_query(subdomain, dns.rdatatype.SOA)
+        response = dns.query.udp(query, server_ip, timeout=timeout)
+        return dns.rcode.to_text(response.rcode())
+    except (dns.exception.DNSException, OSError) as exc:
+        return f"QUERY_FAILED ({exc})"
+
+
+def check_ns_delegation_orphaned(subdomain, _rd=None):
+    """
+    Check whether `subdomain` is delegated (via NS) to a known cloud DNS
+    provider where every one of its own listed name servers refuses to
+    answer authoritatively for it -- i.e. the parent zone still points at
+    a provider account/zone that no longer exists. Confirmed via a
+    direct, non-recursive SOA query to each listed NS server's own IP
+    (REFUSED across the board is the specific signal a provider's edge
+    returns for "no zone configured here", not a transient failure).
+
+    `_rd` (the registered/parent domain) is passed through to
+    resolve_ns() so it can fall back to a direct referral query against
+    the parent zone when the subdomain's own delegation is too broken
+    for the recursive resolver to walk -- see resolve_ns() for why that
+    fallback is necessary, not optional.
+
+    Returns None if there are no NS records at all (not a delegation
+    point). Otherwise returns a dict:
+        {
+            "is_candidate": bool,        # NS matched a known provider pattern
+            "provider": str or None,
+            "ns_records": [str, ...],
+            "confirmed_orphaned": bool,  # every NS server returned REFUSED
+            "per_server_rcode": {host: rcode, ...},
+        }
+    """
+    ns_hostnames = resolve_ns(subdomain, _rd=_rd)
+    if not ns_hostnames:
+        return None
+
+    provider = _detect_ns_delegation_provider(ns_hostnames)
+    if not provider:
+        return {
+            "is_candidate": False,
+            "provider": None,
+            "ns_records": ns_hostnames,
+            "confirmed_orphaned": False,
+            "per_server_rcode": {},
+        }
+
+    per_server_rcode = {}
+    for host in ns_hostnames:
+        ip = _resolve_ns_host_to_ip(host)
+        if not ip:
+            per_server_rcode[host] = "COULD_NOT_RESOLVE"
+            continue
+        per_server_rcode[host] = _query_soa_directly(subdomain, ip)
+
+    confirmed_orphaned = bool(per_server_rcode) and all(
+        v == "REFUSED" for v in per_server_rcode.values()
+    )
+
+    return {
+        "is_candidate": True,
+        "provider": provider,
+        "ns_records": ns_hostnames,
+        "confirmed_orphaned": confirmed_orphaned,
+        "per_server_rcode": per_server_rcode,
+    }
+
 
 # ---------------------------------------------------------------------------
 # Proxy support (v1.1)
@@ -1206,6 +1431,24 @@ def risk_score(
                     "CloudFront returned 403 without active headers"
                     " - distribution may be deleted, manual verification recommended"
                 )
+        elif status == 503:
+            # A live distribution with a broken origin or a failing
+            # Lambda@Edge function returns 503 while still injecting
+            # x-cache/x-amz-cf-id — same distinguishing signal used for
+            # the 403 case above. A live distribution with a broken
+            # edge function is not a takeover, but it's worth flagging
+            # to the client separately as an operational issue.
+            if cf_has_active_headers:
+                reasons.append(
+                    "CloudFront returned 503 with active headers"
+                    " - distribution is live, likely an origin or Lambda@Edge"
+                    " error (not a takeover, but worth reporting separately)"
+                )
+            else:
+                reasons.append(
+                    "CloudFront returned 503 without active headers"
+                    " - inconclusive, manual verification recommended"
+                )
 
     # A-record to non-GitHub infra — not takeover-capable
     if dns_target and dns_target.lower().startswith("a ->"):
@@ -1243,6 +1486,40 @@ def analyze_subdomain(subdomain, _source, _rd, proxies=None):
     # Resolve DNS
     dns_active, raw_dns_target = resolve_dns(subdomain)
     dns_target = clean_dns_target(raw_dns_target)
+
+    # Orphaned NS delegation check -- only when CNAME/A already failed.
+    # A subdomain whose CNAME/A DID resolve cannot be an orphaned
+    # delegation (that provider would refuse every record type under
+    # the name, not just CNAME/A), so skip this extra DNS round-trip
+    # entirely on the common path where dns_active is already True.
+    if not dns_active:
+        ns_check = check_ns_delegation_orphaned(subdomain, _rd=_rd)
+        if ns_check and ns_check["is_candidate"] and ns_check["confirmed_orphaned"]:
+            provider = ns_check["provider"]
+            provider_label = NS_DELEGATION_PROVIDER_LABELS.get(provider, provider)
+            ns_records = ns_check["ns_records"]
+            return {
+                "subdomain": subdomain,
+                "_source": _source,
+                "dns_active": True,
+                "dns_target": "NS -> " + ", ".join(ns_records),
+                "saas": f"{provider}_orphaned_ns_delegation",
+                "http_status": None,
+                "risk_score": 95,
+                "takeover_possible": True,
+                "confidence": "high",
+                "analysis": [
+                    f"Orphaned NS delegation to {provider_label} confirmed - "
+                    f"all {len(ns_records)} delegated name server(s) returned "
+                    f"REFUSED for this exact name",
+                    "Reclaiming this zone grants full DNS control over this "
+                    "subdomain, not just hosting -- includes MX/SPF/DKIM/DMARC, "
+                    "so authenticated-looking outbound email as this subdomain "
+                    "becomes possible (not just a spoofed web page)",
+                ],
+                "relevant_headers": {},
+                "relevant_body_refs": {},
+            }
 
     # HTTP probe (only if DNS resolves)
     if dns_active:
@@ -1789,7 +2066,7 @@ def _render_html_report(_report_data):
     <div class="logo">&#9632; Secure Ideas · Professionally Evil</div>
     <h1>Shadow<span class="red">SaaS</span> Surface Scanner</h1>
     <div class="subtitle">
-      Subdomain Takeover &amp; Dangling CNAME Report &nbsp;·&nbsp;  v{__version__}
+      Subdomain Takeover &amp; Dangling DNS Report &nbsp;·&nbsp;  v{__version__}
       &nbsp;·&nbsp;
       <a href="https://www.linkedin.com/in/jordan-bonagura" target="_blank" rel="noopener noreferrer">Jordan Bonagura</a>
       &nbsp;·&nbsp;
@@ -2335,7 +2612,7 @@ def main():# pylint: disable=too-many-branches,too-many-statements,too-many-loca
         description=f"""
 ┌─────────────────────────────────────────────────────────────────┐
 │               ShadowSaaS Surface Scanner  v{__version__}                │
-│        Subdomain Takeover & Dangling CNAME Detector             │
+│           Subdomain Takeover & Dangling DNS Detector            │
 │                      Jordan Bonagura                            │
 │               Secure Ideas - Professionally Evil                │
 └─────────────────────────────────────────────────────────────────┘
@@ -2350,6 +2627,12 @@ Providers covered:
   AWS     — CloudFront distributions
   GitHub  — GitHub Pages (A-record and CNAME)
   Heroku, Vercel, Netlify, Shopify, Firebase
+
+Orphaned NS delegation takeover (not a dangling CNAME/A -- the parent
+zone's own NS delegation points at a provider account/zone that no
+longer exists; reclaiming it grants full DNS control, MX/SPF/DKIM/DMARC
+included):
+  Azure DNS, AWS Route 53, Google Cloud DNS
 
 Detection modes:
   CT logs      — Certificate Transparency log enumeration

@@ -1,7 +1,7 @@
 {
   "summary": {
-    "total_subdomains": 3,
-    "potential_takeovers": 1,
+    "total_subdomains": 6,
+    "potential_takeovers": 3,
     "targets_scanned": 1
   },
   "results": [
@@ -23,29 +23,83 @@
       ]
     },
     {
+      "subdomain": "payment.example.com",
+      "source": "direct_input",
+      "dns_active": false,
+      "dns_target": "ns1-08.azure-dns.com, ns2-08.azure-dns.net, ns3-08.azure-dns.org, ns4-08.azure-dns.info",
+      "saas": "azure_dns_orphaned_ns_delegation",
+      "http_status": null,
+      "risk_score": 95,
+      "takeover_possible": true,
+      "confidence": "high",
+      "analysis": [
+        "Subdomain authority delegated via NS to Azure DNS",
+        "All 4 delegated nameservers returned REFUSED on direct SOA query",
+        "Azure DNS zone not provisioned - orphaned delegation confirmed",
+        "Critical subdomain name"
+      ]
+    },
+    {
+      "subdomain": "staging-api.example.com",
+      "source": "direct_input",
+      "dns_active": false,
+      "dns_target": "ns-1234.awsdns-12.org, ns-567.awsdns-34.com, ns-890.awsdns-56.net, ns-123.awsdns-78.co.uk",
+      "saas": "aws_route53_orphaned_ns_delegation",
+      "http_status": null,
+      "risk_score": 95,
+      "takeover_possible": true,
+      "confidence": "high",
+      "analysis": [
+        "Subdomain authority delegated via NS to AWS Route 53",
+        "All 4 delegated nameservers returned NXDOMAIN on direct SOA query",
+        "Route 53 hosted zone not provisioned - orphaned delegation confirmed",
+        "Critical subdomain name"
+      ]
+    },
+    {
+      "subdomain": "accounts.example.com",
+      "source": "ct_log",
+      "dns_active": false,
+      "dns_target": "ns1.example-registrar.com, ns2.example-registrar.com",
+      "saas": null,
+      "http_status": null,
+      "risk_score": 30,
+      "takeover_possible": false,
+      "confidence": "low",
+      "analysis": [
+        "Subdomain authority delegated via NS",
+        "Delegated zone resolves normally - not orphaned",
+        "Critical subdomain name"
+      ]
+    },
+    {
       "subdomain": "www.example.com",
       "source": "ct_log",
       "dns_active": true,
-      "dns_target": "203.0.113.42",
+      "dns_target": "192.0.2.10",
       "saas": null,
       "http_status": 200,
       "risk_score": 20,
       "takeover_possible": false,
       "confidence": "low",
-      "analysis": []
+      "analysis": [
+        "DNS active, no SaaS CNAME detected"
+      ]
     },
     {
-      "subdomain": "portal.example.com",
-      "source": "ct_log",
+      "subdomain": "old-blog.example.com",
+      "source": "dns_bruteforce",
       "dns_active": true,
-      "dns_target": "utc-afd01p.azurefd.net",
-      "saas": null,
-      "http_status": 200,
-      "risk_score": 30,
-      "takeover_possible": false,
-      "confidence": "low",
+      "dns_target": "example-blog.netlify.app",
+      "saas": "netlify",
+      "http_status": 404,
+      "risk_score": 85,
+      "takeover_possible": true,
+      "confidence": "high",
       "analysis": [
-        "Critical subdomain name"
+        "Netlify CNAME detected",
+        "Netlify 'not found' signature in response body",
+        "DNS active pointing to SaaS"
       ]
     }
   ]

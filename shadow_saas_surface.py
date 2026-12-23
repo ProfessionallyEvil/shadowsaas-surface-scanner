@@ -48,6 +48,14 @@ GITHUB_PAGES_IPS = {
     "185.199.111.153",
 }
 
+# Vercel's documented static IP for apex-domain A-record configuration.
+# https://vercel.com/docs/concepts/projects/domains/add-a-domain
+VERCEL_APEX_IPS = {"76.76.21.21"}
+
+# Netlify's documented static IP for apex-domain A-record configuration.
+# https://docs.netlify.com/domains-https/custom-domains/configure-external-dns/
+NETLIFY_APEX_IPS = {"75.2.60.5"}
+
 # Azure provider 404-page signatures — confirms the app slot is deleted/unprovisioned.
 # A generic 404 from a live app will NOT contain these strings.
 AZURE_404_SIGNATURES = [
@@ -912,8 +920,15 @@ def is_saas_dns_plausible(saas, dns_target):
     if saas in ("azure_asverify", "azure_traffic_manager", "azure_blob_storage"):
         return True
 
-    # All other SaaS require CNAME — reject A-records
+    # Vercel/Netlify also support a documented static-IP apex A-record
+    # (in addition to their usual CNAME setup) — cross-check the IP itself
+    # rather than treating every A-record as disqualifying.
     if dns_target.startswith("a ->"):
+        if saas == "vercel":
+            return dns_target.replace("a ->", "").strip() in VERCEL_APEX_IPS
+        if saas == "netlify":
+            return dns_target.replace("a ->", "").strip() in NETLIFY_APEX_IPS
+        # All other SaaS require CNAME — reject A-records
         return False
 
     # Firebase requires googlehosted.com in the CNAME target
@@ -942,6 +957,10 @@ def detect_saas_by_domain(subdomain, dns_target, _rd):
         ip = _tgt.strip()
         if ip in GITHUB_PAGES_IPS:
             return "github_pages"
+        if ip in VERCEL_APEX_IPS:
+            return "vercel"
+        if ip in NETLIFY_APEX_IPS:
+            return "netlify"
 
     # ----------------------------
     # First-party / internal DNS
@@ -1450,9 +1469,14 @@ def risk_score(
                     " - inconclusive, manual verification recommended"
                 )
 
-    # A-record to non-GitHub infra — not takeover-capable
+    # A-record with no surviving SaaS classification — not takeover-capable.
+    # `saas` has already passed is_saas_dns_plausible()'s gate by this point,
+    # so whatever provider (if any) survived that check is trusted here
+    # instead of this block keeping its own separate, easily-stale copy of
+    # "which providers are A-record-capable" (that duplication is exactly
+    # what let Vercel/Netlify apex A-records fall through before).
     if dns_target and dns_target.lower().startswith("a ->"):
-        if saas != "github_pages":
+        if not saas:
             reasons.append("A record points to first-party infrastructure")
             takeover_possible = False
 
@@ -1527,13 +1551,23 @@ def analyze_subdomain(subdomain, _source, _rd, proxies=None):
     else:
         status, headers, body = None, {}, ""
 
-    # Detect SaaS provider
-    saas = detect_saas_by_domain(subdomain, dns_target, _rd)
+    # Detect SaaS provider.
+    #
+    # NOTE: detect_saas_by_domain(), is_saas_dns_plausible() and risk_score()
+    # all distinguish A-records from CNAMEs by checking for a literal
+    # "a ->" / "cname ->" prefix on the dns_target string they're handed.
+    # The cleaned `dns_target` above (clean_dns_target() already stripped
+    # that prefix) can never match those checks — so they must be called
+    # with the RAW, prefixed `raw_dns_target` instead, or every A-record
+    # vs. CNAME distinction downstream silently never fires. The cleaned
+    # `dns_target` is still what goes into this function's return value
+    # (and anywhere else in the file that only needs the bare host/IP).
+    saas = detect_saas_by_domain(subdomain, raw_dns_target, _rd)
     if not saas:
         saas = fingerprint_saas(headers, body)
 
     # DNS sanity check — discard SaaS classification if DNS doesn't support it
-    if saas and not is_saas_dns_plausible(saas, dns_target):
+    if saas and not is_saas_dns_plausible(saas, raw_dns_target):
         saas = None
 
     # Calculate risk — pass headers so CloudFront block can inspect them
@@ -1544,7 +1578,7 @@ def analyze_subdomain(subdomain, _source, _rd, proxies=None):
         status,
         body,
         _source,
-        dns_target=dns_target,
+        dns_target=raw_dns_target,
         _rd=_rd,
         headers=headers,
     )

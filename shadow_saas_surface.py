@@ -24,7 +24,7 @@ import urllib3
 import os
 from urllib.parse import urlparse
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 BRUTEFORCE_NAMES = [
     "api", "admin", "login", "auth", "portal",

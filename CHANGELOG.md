@@ -4,6 +4,31 @@ All notable changes to ShadowSaaS Surface Scanner are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-23
+
+### Fixed
+- `analyze_subdomain()` was passing the already-prefix-stripped `dns_target`
+  into `detect_saas_by_domain()`, `is_saas_dns_plausible()`, and `risk_score()`,
+  instead of the raw `"A -> "`/`"CNAME -> "`-prefixed value those functions
+  rely on to tell A-records from CNAMEs apart. Since the cleaned string never
+  carries that prefix, every A-record-vs-CNAME check downstream could never
+  fire — this silently broke the existing GitHub Pages A-record detection
+  (masked only because `fingerprint_saas()` independently catches it via body
+  text) and suppressed the `"Dangling CNAME detected"` reason from appearing
+  in any generic CNAME-based SaaS finding. Fixed by passing the raw,
+  prefixed `raw_dns_target` into all three calls instead; the cleaned
+  `dns_target` is unchanged everywhere else, including the JSON output field.
+- Added `VERCEL_APEX_IPS` (`76.76.21.21`) and `NETLIFY_APEX_IPS`
+  (`75.2.60.5`) so Vercel's and Netlify's documented static apex A-records
+  are recognized as takeover-capable, matching the existing GitHub Pages
+  A-record handling instead of being unconditionally rejected as
+  first-party infrastructure.
+
+### Compatibility
+- Fully backward compatible. No new `saas` values; existing findings are
+  unaffected except where the bug above was previously suppressing a
+  correct result.
+
 ## [1.3.0] - 2026-12-12
 
 ### Added
